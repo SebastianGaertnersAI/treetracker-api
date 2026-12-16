@@ -132,6 +132,28 @@ const { randomUUID, randomInt } = require('crypto'),
       }),
       (e) => e.statusCode === 404,
     );
+    const queued = await flow.queue(context, req, {
+      organizationId: org,
+      projectId: project,
+      reviewMode: 'candidates',
+      size: 100,
+    });
+    assert(queued.rows.some((r) => r.id === fresh));
+    assert.equal(queued.reviewMode, 'candidates');
+    const noCandidate = await capture({ lon: 39.01 });
+    const separate = await flow.queue(context, req, {
+      organizationId: org,
+      projectId: project,
+      reviewMode: 'unregistered',
+      size: 100,
+    });
+    assert(separate.rows.some((r) => r.id === noCandidate));
+    assert(!separate.rows.some((r) => r.id === fresh));
+    assert(!queued.rows.some((r) => r.id === noCandidate));
+    await assert.rejects(
+      flow.queue(context, req, { organizationId: org, reviewMode: 'guess' }),
+      (e) => e.statusCode === 400,
+    );
     const body = {
       organizationId: org,
       mode: 'existing_tree',

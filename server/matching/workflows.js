@@ -19,17 +19,20 @@ const sourceSql = `SELECT c.*,c.updated_at::text AS version,s.project_id,p.name 
  WHERE c.status='active' AND c.tree_id IS NULL AND c.planting_organization_id=$1
  AND (s.organization_id=o.id::text OR s.organization_id=o.entity_id::text)
  AND (s.project_id IS NULL OR p.id IS NOT NULL)`;
-const candidateSql = `SELECT t.id,t.latest_capture_id,t.image_url,t.lat,t.lon,t.species_id,t.updated_at::text AS version,
- ST_Distance(t.estimated_geographic_location,$2::geography) AS distance_m,
+function candidateQuery(org, point, project, observed) {
+  return `SELECT t.id,t.latest_capture_id,t.image_url,t.lat,t.lon,t.species_id,t.updated_at::text AS version,
+ ST_Distance(t.estimated_geographic_location,${point}::geography) AS distance_m,
  min(h.captured_at) AS first_observed,max(h.captured_at) AS last_observed,count(*)::int AS capture_count
  FROM treetracker.tree t JOIN treetracker.capture h ON h.tree_id=t.id AND h.status='active'
  JOIN field_data.session hs ON hs.id=h.session_id
- WHERE t.status='active' AND ST_DWithin(t.estimated_geographic_location,$2::geography,6)
- AND h.planting_organization_id=$1 AND hs.project_id IS NOT DISTINCT FROM $3::uuid
+ WHERE t.status='active' AND ST_DWithin(t.estimated_geographic_location,${point}::geography,6)
+ AND h.planting_organization_id=${org} AND hs.project_id IS NOT DISTINCT FROM ${project}::uuid
  AND NOT EXISTS(SELECT 1 FROM treetracker.capture x LEFT JOIN field_data.session xs ON xs.id=x.session_id
-   WHERE x.tree_id=t.id AND x.status='active' AND (x.planting_organization_id IS DISTINCT FROM $1::uuid OR xs.id IS NULL OR xs.project_id IS DISTINCT FROM $3::uuid))
- GROUP BY t.id HAVING min(h.captured_at)+interval '30 days'<=$4::timestamptz AND max(h.captured_at)<$4::timestamptz
+   WHERE x.tree_id=t.id AND x.status='active' AND (x.planting_organization_id IS DISTINCT FROM ${org}::uuid OR xs.id IS NULL OR xs.project_id IS DISTINCT FROM ${project}::uuid))
+ GROUP BY t.id HAVING min(h.captured_at)+interval '30 days'<=${observed}::timestamptz AND max(h.captured_at)<${observed}::timestamptz
  ORDER BY distance_m,t.id LIMIT 51`;
+}
+const candidateSql = candidateQuery('$1', '$2', '$3', '$4');
 async function source(db, org, id) {
   const row = (await db.query(`${sourceSql} AND c.id=$2`, [org, uuid(id)]))
     .rows[0];
@@ -69,13 +72,31 @@ async function queue(s, req, q) {
   )
     throw new DomainError(400, 'Invalid date range');
   const capture = q.captureId ? uuid(q.captureId) : null;
+  const reviewMode = q.reviewMode || 'all';
+  if (!['all', 'candidates', 'unregistered'].includes(reviewMode))
+    throw new DomainError(400, 'Choose a valid matching review task');
+  const eligible = candidateQuery(
+    '$1',
+    'c.estimated_geographic_location',
+    's.project_id',
+    'c.captured_at',
+  );
+  const reviewFilter =
+    reviewMode === 'all'
+      ? ''
+      : ` AND ${
+          reviewMode === 'unregistered' ? 'NOT ' : ''
+        }EXISTS(${eligible})`;
+
   const { rows } = await s.pool.query(
-    `${sourceSql} AND ($2::uuid IS NULL OR c.session_id=$2) AND ($3::uuid IS NULL OR s.project_id=$3)
+    `${sourceSql}${reviewFilter} AND ($2::uuid IS NULL OR c.session_id=$2) AND ($3::uuid IS NULL OR s.project_id=$3)
  AND ($6::timestamptz IS NULL OR c.captured_at >= $6) AND ($7::timestamptz IS NULL OR c.captured_at < $7::timestamptz+interval '1 day') AND ($8::uuid IS NULL OR c.id=$8) ORDER BY c.captured_at,c.id LIMIT $4 OFFSET $5`,
     [org, session, project, size + 1, offset, start, end, capture],
   );
   return {
     ...s.page(rows, size),
+    reviewMode,
+    sort: 'oldest_first',
     rules: { radius_m: radius, minimum_tree_age_days: minDays },
     organizationId: org,
   };
