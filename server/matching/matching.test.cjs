@@ -49,8 +49,8 @@ async function request({ path = '', method = 'GET', bearer, body, pool } = {}) {
           sql.includes('FROM stakeholder.stakeholder')
             ? { rows: [{ id: org }], rowCount: 1 }
             : sql.includes('FROM stakeholder.organization_user')
-            ? { rows: [{ permissions: [] }], rowCount: 1 }
-            : { rows: [], rowCount: 0 },
+              ? { rows: [{ permissions: [] }], rowCount: 1 }
+              : { rows: [], rowCount: 0 },
       },
     }),
   );
@@ -151,4 +151,42 @@ test('read-only mode refuses decision writes before database access', async () =
     if (previous === undefined) delete process.env.DEMO_READ_ONLY;
     else process.env.DEMO_READ_ONLY = previous;
   }
+});
+
+test('first-observation registration is authenticated, scoped and needs persisted intent', async () => {
+  assert.equal((await request({ path: '/capabilities' })).status, 401);
+  assert.deepEqual(
+    (await request({ path: '/capabilities', bearer: await token() })).body,
+    { firstObservationRegistration: true },
+  );
+  assert.equal(
+    (
+      await request({
+        path: '/first-observations',
+        method: 'POST',
+        bearer: await token(['org']),
+        body: {
+          organizationId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          verificationRequestId: actor,
+        },
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await request({
+        path: '/first-observations',
+        method: 'POST',
+        bearer: await token(),
+        body: {
+          organizationId: org,
+          verificationRequestId: actor,
+          confirmNewTree: true,
+          captureIds: [actor],
+        },
+      })
+    ).status,
+    404,
+  );
 });

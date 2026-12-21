@@ -129,7 +129,7 @@ async function history(s, req, captureId, treeId, q) {
     size,
   );
 }
-async function decide(s, req, captureId, b) {
+async function decide(s, req, captureId, b, provenance = {}) {
   const org = await scope(s, req, b);
   const actor = uuid(req.user.id, 'Reviewer');
   const capture = uuid(captureId);
@@ -163,6 +163,9 @@ async function decide(s, req, captureId, b) {
         treeVersion,
         reason,
         confirmNewTree: mode === 'new_tree',
+        ...(provenance.verificationRequestId
+          ? { verificationRequestId: provenance.verificationRequestId }
+          : {}),
       }),
     )
     .digest('hex');
@@ -272,7 +275,16 @@ async function decide(s, req, captureId, b) {
         version,
         treeVersion,
         selected?.distance_m ?? null,
-        JSON.stringify({ radius_m: radius, minimum_tree_age_days: minDays }),
+        JSON.stringify({
+          radius_m: radius,
+          minimum_tree_age_days: minDays,
+          ...(provenance.verificationRequestId
+            ? {
+                verification_request_id: provenance.verificationRequestId,
+                source: 'verification_first_observation',
+              }
+            : {}),
+        }),
         selected?.latest_capture_id ?? null,
       ],
     );
@@ -296,6 +308,88 @@ async function decide(s, req, captureId, b) {
     db.release();
   }
 }
+// A verification flag is a durable human decision, not an automatic proximity inference.
+// Tree writes still run through the same versioned, audited owner workflow.
+async function firstObservations(s, req, b) {
+  const org = await scope(s, req, b);
+  const verification = uuid(b.verificationRequestId, 'Verification request');
+  const { rows } = await s.pool.query(
+    `SELECT v.capture_id,
+    v.annotations->>'first_observation_capture_version' AS version,c.tree_id,
+    e.tree_id AS registered_tree,e.policy->>'verification_request_id' AS origin
+    FROM field_data.capture_verification v
+    JOIN treetracker.capture c ON c.id=v.capture_id
+    LEFT JOIN treetracker.capture_matching_event e ON e.capture_id=c.id
+    WHERE v.request_id=$1 AND v.organization_id=$2 AND v.decision='approved'
+      AND v.annotations->'first_observation'='true'::jsonb
+    ORDER BY v.capture_id LIMIT 101`,
+    [verification, org],
+  );
+  if (!rows.length)
+    throw new DomainError(
+      404,
+      'No approved first-observation decisions in this organization',
+    );
+  if (rows.length > 100)
+    throw new DomainError(400, 'At most 100 first observations per approval');
+  const results = [];
+  const deadline = Date.now() + 18000;
+  for (const row of rows) {
+    if (row.origin === verification && row.registered_tree === row.tree_id) {
+      results.push({
+        capture_id: row.capture_id,
+        tree_id: row.tree_id,
+        registered: true,
+        replayed: true,
+      });
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      results.push({
+        capture_id: row.capture_id,
+        registered: false,
+        error: 'Registration is pending; retry to continue',
+      });
+      continue;
+    }
+    // Stable command ID survives network retries; the matching audit retains the actual actor.
+    const digest = createHash('sha256')
+      .update(`first-observation:${verification}:${row.capture_id}`)
+      .digest('hex');
+    const requestId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+    try {
+      const result = await decide(
+        s,
+        req,
+        row.capture_id,
+        {
+          organizationId: org,
+          requestId,
+          mode: 'new_tree',
+          confirmNewTree: true,
+          captureVersion: row.version,
+          reason: 'First observation confirmed during verification',
+        },
+        { verificationRequestId: verification },
+      );
+      results.push({ capture_id: row.capture_id, registered: true, ...result });
+    } catch (error) {
+      results.push({
+        capture_id: row.capture_id,
+        registered: false,
+        error: error.statusCode
+          ? error.message
+          : 'Registration unavailable; retry to continue',
+      });
+    }
+  }
+  return {
+    requested: rows.length,
+    registered: results.filter((r) => r.registered).length,
+    pending: results.filter((r) => !r.registered).length,
+    results,
+  };
+}
 async function audit(s, req, q) {
   const org = await scope(s, req, q);
   const { size, offset } = paging(q);
@@ -315,6 +409,7 @@ module.exports = {
   detail,
   history,
   decide,
+  firstObservations,
   audit,
   radius,
   minDays,
