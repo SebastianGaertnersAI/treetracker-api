@@ -19,20 +19,20 @@ const sourceSql = `SELECT c.*,c.updated_at::text AS version,s.project_id,p.name 
  WHERE c.status='active' AND c.tree_id IS NULL AND c.planting_organization_id=$1
  AND (s.organization_id=o.id::text OR s.organization_id=o.entity_id::text)
  AND (s.project_id IS NULL OR p.id IS NOT NULL)`;
-function candidateQuery(org, point, project, observed) {
+function candidateQuery(org, point, observed) {
   return `SELECT t.id,t.latest_capture_id,t.image_url,t.lat,t.lon,t.species_id,t.updated_at::text AS version,
  ST_Distance(t.estimated_geographic_location,${point}::geography) AS distance_m,
  min(h.captured_at) AS first_observed,max(h.captured_at) AS last_observed,count(*)::int AS capture_count
  FROM treetracker.tree t JOIN treetracker.capture h ON h.tree_id=t.id AND h.status='active'
  JOIN field_data.session hs ON hs.id=h.session_id
  WHERE t.status='active' AND ST_DWithin(t.estimated_geographic_location,${point}::geography,6)
- AND h.planting_organization_id=${org} AND hs.project_id IS NOT DISTINCT FROM ${project}::uuid
+ AND h.planting_organization_id=${org}
  AND NOT EXISTS(SELECT 1 FROM treetracker.capture x LEFT JOIN field_data.session xs ON xs.id=x.session_id
-   WHERE x.tree_id=t.id AND x.status='active' AND (x.planting_organization_id IS DISTINCT FROM ${org}::uuid OR xs.id IS NULL OR xs.project_id IS DISTINCT FROM ${project}::uuid))
+   WHERE x.tree_id=t.id AND x.status='active' AND (x.planting_organization_id IS DISTINCT FROM ${org}::uuid OR xs.id IS NULL))
  GROUP BY t.id HAVING min(h.captured_at)+interval '30 days'<=${observed}::timestamptz AND max(h.captured_at)<${observed}::timestamptz
  ORDER BY distance_m,t.id LIMIT 51`;
 }
-const candidateSql = candidateQuery('$1', '$2', '$3', '$4');
+const candidateSql = candidateQuery('$1', '$2', '$3');
 async function source(db, org, id) {
   const row = (await db.query(`${sourceSql} AND c.id=$2`, [org, uuid(id)]))
     .rows[0];
@@ -53,7 +53,6 @@ async function candidates(db, org, c) {
     await db.query(candidateSql, [
       org,
       c.estimated_geographic_location,
-      c.project_id,
       c.captured_at,
     ])
   ).rows;
@@ -78,7 +77,6 @@ async function queue(s, req, q) {
   const eligible = candidateQuery(
     '$1',
     'c.estimated_geographic_location',
-    's.project_id',
     'c.captured_at',
   );
   const reviewFilter =
@@ -239,7 +237,7 @@ async function decide(s, req, captureId, b, provenance = {}) {
       if (!selected)
         throw new DomainError(
           409,
-          'Tree no longer meets project, organization, distance or date criteria',
+          'Tree no longer meets organization, distance or date criteria',
         );
     }
     const linkedTree = tree || randomUUID();

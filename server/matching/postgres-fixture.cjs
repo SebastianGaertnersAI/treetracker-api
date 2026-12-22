@@ -120,11 +120,12 @@ const { randomUUID, randomInt } = require('crypto'),
     const fresh = await capture(),
       detail = await flow.detail(context, req, fresh, { organizationId: org });
     assert.deepEqual(
-      detail.candidates.map((r) => r.id),
-      [tree],
+      detail.candidates.map((r) => r.id).sort(),
+      [tree, foreign].sort(),
+      'A same-organization tree remains eligible across project changes',
     );
     assert(
-      !detail.candidates.some((r) => [foreign, far, young].includes(r.id)),
+      !detail.candidates.some((r) => [far, young].includes(r.id)),
     );
     await assert.rejects(
       flow.detail(context, req, fresh, {
@@ -283,7 +284,7 @@ const { randomUUID, randomInt } = require('crypto'),
       null,
     );
     console.log(
-      'PASS: six-metre / 30-day rules, project exclusion, pending denial, existing/new tree matching, latest pointers, stale conflicts, request replay/hash mismatch, audit/outbox and token reconciliation gate. All fixtures rolled back.',
+      'PASS: six-metre / 30-day rules, same-organization cross-project matching, pending denial, existing/new tree matching, latest pointers, stale conflicts, request replay/hash mismatch, audit/outbox and token reconciliation gate. All fixtures rolled back.',
     );
   } finally {
     await db.query('ROLLBACK');
